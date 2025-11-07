@@ -21,6 +21,7 @@ use uv_pep508::MarkerTree;
 use uv_preview::Preview;
 use uv_python::{
     EnvironmentPreference, PythonDownloads, PythonInstallation, PythonPreference, PythonRequest,
+    PythonVariant, VersionRequest,
 };
 use uv_requirements::{RequirementsSource, RequirementsSpecification};
 use uv_settings::{PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
@@ -37,7 +38,7 @@ use crate::commands::project::{
     sync_environment, update_environment,
 };
 use crate::commands::tool::common::{
-    finalize_tool_install, refine_interpreter, remove_entrypoints,
+    fetch_tool_requires_python, finalize_tool_install, refine_interpreter, remove_entrypoints,
 };
 use crate::commands::tool::{Target, ToolRequest};
 use crate::commands::{diagnostics, reporters::PythonDownloadReporter};
@@ -73,7 +74,74 @@ pub(crate) async fn install(
 ) -> Result<ExitStatus> {
     let reporter = PythonDownloadReporter::single(printer);
 
-    let python_request = python.as_deref().map(PythonRequest::parse);
+    let mut python_request = python.as_deref().map(PythonRequest::parse);
+
+    // Parse the input requirement early to enable preflight checks.
+    let request = ToolRequest::parse(&package, from.as_deref())?;
+
+    // Preflight: If the user didn't pass --python, inspect the top-level tool's requires-python
+    // and use that to refine/select a compatible interpreter before any resolution.
+    if python_request.is_none() || matches!(python_request.as_ref(), Some(PythonRequest::Default)) {
+        if let ToolRequest::Package {
+            target: Target::Version(.., name, _, version),
+            ..
+        } = &request
+        {
+            // Fetch the tool's requires-python metadata.
+            if let Ok(Some(requires_python)) = fetch_tool_requires_python(
+                name,
+                Some(version),
+                &client_builder,
+                &settings.resolver,
+                &cache,
+                &concurrency,
+            )
+            .await
+            {
+                debug!(
+                    "Found requires-python for tool `{}`: {}",
+                    name, requires_python
+                );
+
+                // Refine the PythonRequest based on the tool's requires-python.
+                let requires_python_request = PythonRequest::Version(VersionRequest::Range(
+                    requires_python,
+                    PythonVariant::Default,
+                ));
+
+                python_request = Some(requires_python_request);
+            }
+        } else if let ToolRequest::Package {
+            target: Target::Latest(.., name, _),
+            ..
+        } = &request
+        {
+            // Fetch the tool's requires-python metadata for the latest version.
+            if let Ok(Some(requires_python)) = fetch_tool_requires_python(
+                name,
+                None,
+                &client_builder,
+                &settings.resolver,
+                &cache,
+                &concurrency,
+            )
+            .await
+            {
+                debug!(
+                    "Found requires-python for tool `{}`: {}",
+                    name, requires_python
+                );
+
+                // Refine the PythonRequest based on the tool's requires-python.
+                let requires_python_request = PythonRequest::Version(VersionRequest::Range(
+                    requires_python,
+                    PythonVariant::Default,
+                ));
+
+                python_request = Some(requires_python_request);
+            }
+        }
+    }
 
     // Pre-emptively identify a Python interpreter. We need an interpreter to resolve any unnamed
     // requirements, even if we end up using a different interpreter for the tool install itself.
@@ -96,9 +164,6 @@ pub(crate) async fn install(
     // Initialize any shared state.
     let state = PlatformState::default();
     let workspace_cache = WorkspaceCache::default();
-
-    // Parse the input requirement.
-    let request = ToolRequest::parse(&package, from.as_deref())?;
 
     // If the user passed, e.g., `ruff@latest`, refresh the cache.
     let cache = if request.is_latest() {

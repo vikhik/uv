@@ -1,4 +1,4 @@
-use anyhow::{Context, bail};
+use anyhow::{Context, Result, bail};
 use itertools::Itertools;
 use owo_colors::OwoColorize;
 use std::{
@@ -6,12 +6,14 @@ use std::{
     ffi::OsString,
     fmt::Write,
     path::Path,
+    sync::Arc,
 };
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use uv_cache::Cache;
-use uv_client::BaseClientBuilder;
-use uv_distribution_types::Requirement;
-use uv_distribution_types::{InstalledDist, Name};
+use uv_client::{BaseClientBuilder, RegistryClientBuilder};
+use uv_configuration::Concurrency;
+use uv_distribution_types::{IndexCapabilities, InstalledDist, Name, Requirement};
 use uv_fs::Simplified;
 #[cfg(unix)]
 use uv_fs::replace_symlink;
@@ -32,6 +34,76 @@ use crate::commands::pip;
 use crate::commands::project::ProjectError;
 use crate::commands::reporters::PythonDownloadReporter;
 use crate::printer::Printer;
+use crate::settings::ResolverSettings;
+
+/// Fetch the `requires-python` metadata for a tool package from the index.
+///
+/// This is used to refine the Python interpreter selection before resolution.
+pub(crate) async fn fetch_tool_requires_python(
+    package_name: &PackageName,
+    version: Option<&Version>,
+    client_builder: &BaseClientBuilder<'_>,
+    settings: &ResolverSettings,
+    cache: &Cache,
+    concurrency: &Concurrency,
+) -> Result<Option<VersionSpecifiers>> {
+    let ResolverSettings {
+        index_locations,
+        index_strategy,
+        keyring_provider,
+        ..
+    } = settings;
+
+    let client_builder = client_builder.clone().keyring(*keyring_provider);
+
+    // Initialize the registry client.
+    let client = RegistryClientBuilder::new(client_builder, cache.clone())
+        .index_locations(index_locations.clone())
+        .index_strategy(*index_strategy)
+        .build();
+
+    let capabilities = IndexCapabilities::default();
+    let download_concurrency = Arc::new(Semaphore::new(concurrency.downloads));
+
+    // Fetch package metadata from the index.
+    let responses = client
+        .package_metadata(package_name, None, &capabilities, &download_concurrency)
+        .await?;
+
+    // Find the best matching version and extract requires-python.
+    for (_index_url, metadata_format) in responses {
+        match metadata_format {
+            uv_client::MetadataFormat::Simple(simple_metadata) => {
+                // Deserialize the archived metadata to access the requires-python field.
+                let simple_metadata = uv_client::OwnedArchive::deserialize(&simple_metadata);
+
+                // Find the best matching version.
+                let metadatum = if let Some(version) = version {
+                    // If a specific version was requested, find an exact match.
+                    simple_metadata
+                        .iter()
+                        .find(|datum| &datum.version == version)
+                } else {
+                    // Otherwise, find the latest version.
+                    simple_metadata.iter().max_by_key(|datum| &datum.version)
+                };
+
+                if let Some(metadatum) = metadatum {
+                    if let Some(metadata) = &metadatum.metadata {
+                        return Ok(metadata.requires_python.clone());
+                    }
+                }
+            }
+            uv_client::MetadataFormat::Flat(_) => {
+                // Flat index format - we'd need to parse this differently
+                // For now, skip it and try other indexes
+                continue;
+            }
+        }
+    }
+
+    Ok(None)
+}
 
 /// Return all packages which contain an executable with the given name.
 pub(super) fn matching_packages(name: &str, site_packages: &SitePackages) -> Vec<InstalledDist> {
