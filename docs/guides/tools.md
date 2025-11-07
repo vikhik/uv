@@ -247,8 +247,7 @@ $ uv tool upgrade --all
 
 ## Requesting Python versions
 
-By default, uv will use your default Python interpreter (the first it finds) when running,
-installing, or upgrading tools. You can specify the Python interpreter to use with the `--python`
+By default, uv will respect requires-python statements when running, installing, or upgrading tools. You can specify the Python interpreter to use with the `--python`
 option.
 
 For example, to request a specific Python version when running a tool:
