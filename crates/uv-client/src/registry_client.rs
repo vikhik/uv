@@ -26,7 +26,7 @@ use uv_distribution_types::{
 };
 use uv_metadata::{read_metadata_async_seek, read_metadata_async_stream};
 use uv_normalize::PackageName;
-use uv_pep440::Version;
+use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::MarkerEnvironment;
 use uv_platform_tags::Platform;
 use uv_pypi_types::{PypiSimpleDetail, PyxSimpleDetail, ResolutionMetadata};
@@ -1152,17 +1152,30 @@ impl SimpleMetadata {
         base: &Url,
     ) -> Self {
         let mut version_map: BTreeMap<Version, VersionFiles> = BTreeMap::default();
+        let mut version_requires_python: BTreeMap<Version, Option<VersionSpecifiers>> =
+            BTreeMap::default();
 
         // Convert to a reference-counted string.
         let base = SmallString::from(base.as_str());
 
-        // Group the distributions by version and kind
+        // Group the distributions by version and kind, and collect requires_python
         for file in files {
             let Some(filename) = DistFilename::try_from_filename(&file.filename, package_name)
             else {
                 warn!("Skipping file for {package_name}: {}", file.filename);
                 continue;
             };
+
+            // Collect requires_python from the PypiFile before converting to File
+            let version = filename.version().clone();
+            if let Some(requires_python) = &file.requires_python {
+                // If we already have a requires_python for this version, keep the first one
+                // (they should be the same across all files for a version)
+                version_requires_python
+                    .entry(version.clone())
+                    .or_insert_with(|| requires_python.as_ref().ok().cloned());
+            }
+
             let file = match File::try_from_pypi(file, &base) {
                 Ok(file) => file,
                 Err(err) => {
@@ -1171,7 +1184,7 @@ impl SimpleMetadata {
                     continue;
                 }
             };
-            match version_map.entry(filename.version().clone()) {
+            match version_map.entry(version) {
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
                     entry.get_mut().push(filename, file);
                 }
@@ -1186,10 +1199,25 @@ impl SimpleMetadata {
         Self(
             version_map
                 .into_iter()
-                .map(|(version, files)| SimpleMetadatum {
-                    version,
-                    files,
-                    metadata: None,
+                .map(|(version, files)| {
+                    // Create ResolutionMetadata with requires_python if available
+                    let metadata =
+                        version_requires_python
+                            .remove(&version)
+                            .flatten()
+                            .map(|requires_python| ResolutionMetadata {
+                                name: package_name.clone(),
+                                version: version.clone(),
+                                requires_dist: Box::new([]),
+                                requires_python: Some(requires_python),
+                                provides_extra: Box::new([]),
+                                dynamic: false,
+                            });
+                    SimpleMetadatum {
+                        version,
+                        files,
+                        metadata,
+                    }
                 })
                 .collect(),
         )
