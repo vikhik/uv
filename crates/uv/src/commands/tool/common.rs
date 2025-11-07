@@ -36,7 +36,8 @@ use crate::commands::reporters::PythonDownloadReporter;
 use crate::printer::Printer;
 use crate::settings::ResolverSettings;
 
-/// Fetch the `requires-python` metadata for a tool package from the index.
+/// Fetch the `requires-python` metadata for a tool package from the index and convert it to a
+/// `PythonRequest`.
 ///
 /// This is used to refine the Python interpreter selection before resolution.
 pub(crate) async fn fetch_tool_requires_python(
@@ -46,7 +47,7 @@ pub(crate) async fn fetch_tool_requires_python(
     settings: &ResolverSettings,
     cache: &Cache,
     concurrency: &Concurrency,
-) -> Result<Option<VersionSpecifiers>> {
+) -> Result<Option<PythonRequest>> {
     let ResolverSettings {
         index_locations,
         index_strategy,
@@ -90,7 +91,12 @@ pub(crate) async fn fetch_tool_requires_python(
 
                 if let Some(metadatum) = metadatum {
                     if let Some(metadata) = &metadatum.metadata {
-                        return Ok(metadata.requires_python.clone());
+                        if let Some(requires_python) = &metadata.requires_python {
+                            return Ok(Some(PythonRequest::Version(VersionRequest::Range(
+                                requires_python.clone(),
+                                PythonVariant::Default,
+                            ))));
+                        }
                     }
                 }
             }
