@@ -82,33 +82,64 @@ pub(crate) async fn install(
     // and use that to refine/select a compatible interpreter before any resolution.
     if python_request.is_none() || matches!(python_request.as_ref(), Some(PythonRequest::Default)) {
         if let ToolRequest::Package { target, .. } = &request {
-            let (name, version) = match target {
-                Target::Version(.., name, _, version) => (Some(name), Some(version)),
-                Target::Latest(.., name, _) => (Some(name), None),
-                Target::Unspecified(_) => {
-                    // Can't fetch requires-python without a package name
-                    // (would need to resolve the name first, which requires an interpreter)
-                    (None, None)
+            // Handle Target::Unspecified separately since we need to parse the name
+            // and can't return a reference to a local value
+            match target {
+                Target::Unspecified(from) => {
+                    // Try to parse the string as a PackageName and fetch the latest version's requires-python.
+                    match PackageName::from_str(*from) {
+                        Ok(parsed_name) => {
+                            // Fetch the tool's requires-python metadata and convert to PythonRequest.
+                            if let Ok(Some(refined_request)) = fetch_tool_requires_python(
+                                &parsed_name,
+                                None,
+                                &client_builder,
+                                &settings.resolver,
+                                &cache,
+                                &concurrency,
+                            )
+                            .await
+                            {
+                                debug!(
+                                    "Found requires-python for tool `{}`: {}",
+                                    parsed_name, refined_request
+                                );
+                                python_request = Some(refined_request);
+                            }
+                        }
+                        Err(_) => {
+                            // Can't fetch requires-python if we can't parse it as a package name
+                            // (would need to resolve the name first, which requires an interpreter)
+                        }
+                    }
                 }
-            };
+                _ => {
+                    // Handle Target::Version and Target::Latest which already have PackageName references
+                    let (name, version) = match target {
+                        Target::Version(.., name, _, version) => (Some(name), Some(version)),
+                        Target::Latest(.., name, _) => (Some(name), None),
+                        _ => unreachable!(),
+                    };
 
-            if let Some(name) = name {
-                // Fetch the tool's requires-python metadata and convert to PythonRequest.
-                if let Ok(Some(refined_request)) = fetch_tool_requires_python(
-                    name,
-                    version,
-                    &client_builder,
-                    &settings.resolver,
-                    &cache,
-                    &concurrency,
-                )
-                .await
-                {
-                    debug!(
-                        "Found requires-python for tool `{}`: {}",
-                        name, refined_request
-                    );
-                    python_request = Some(refined_request);
+                    if let Some(name) = name {
+                        // Fetch the tool's requires-python metadata and convert to PythonRequest.
+                        if let Ok(Some(refined_request)) = fetch_tool_requires_python(
+                            name,
+                            version,
+                            &client_builder,
+                            &settings.resolver,
+                            &cache,
+                            &concurrency,
+                        )
+                        .await
+                        {
+                            debug!(
+                                "Found requires-python for tool `{}`: {}",
+                                name, refined_request
+                            );
+                            python_request = Some(refined_request);
+                        }
+                    }
                 }
             }
         }
